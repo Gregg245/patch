@@ -1,0 +1,115 @@
+From: Gregg <gregg245@gmail.com>
+Date: Thu, 22 May 2026
+Subject: [PATCH] Fix vision/multimodal support for local LLM providers
+
+Screen Vision and all image-returning plugins stopped working in v2.7.0.
+The AI received screenshots but described them with CLIP atmospheric text
+("soft lighting", "home office feel") instead of reading screen content.
+
+Root cause: two bugs in the v2.7.0 vision guard (added 2026-05-15):
+
+1. The llm_config builder in __init__.py did not forward the
+   `supports_vision` key from provider config, so an explicit override
+   in user/settings.json was silently dropped before reaching the
+   provider instance.
+
+2. openai_compat.py vision model name indicators were outdated — Gemma 3,
+   Gemma 4, InternVL, MoonDream, SmolVLM, Phi-4 multimodal, and others
+   were not recognised, and were treated as text-only models. Local models
+   like Qwen3.5 (multimodal) were affected.
+
+When supports_images returned False, _extract_tool_images fell back to
+core/vibes.py (CLIP-based atmospheric describer) instead of sending the
+actual image to the LLM.
+
+---
+ core/chat/llm_providers/__init__.py    | 3 +++
+ core/chat/llm_providers/openai_compat.py | 23 ++++++++++++++++++-----
+ 2 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/core/chat/llm_providers/__init__.py b/core/chat/llm_providers/__init__.py
+--- a/core/chat/llm_providers/__init__.py
++++ b/core/chat/llm_providers/__init__.py
+@@ -214,6 +214,9 @@ class ProviderRegistry:
+             # Config hints from presets
+             'session_affinity': config.get('session_affinity', False),
+             'strip_penalties': config.get('strip_penalties', False),
++            # Vision override — lets custom providers declare multimodal support
++            # explicitly in user/settings.json without relying on model name detection.
++            'supports_vision': config.get('supports_vision'),
+         }
+
+         try:
+
+diff --git a/core/chat/llm_providers/openai_compat.py b/core/chat/llm_providers/openai_compat.py
+--- a/core/chat/llm_providers/openai_compat.py
++++ b/core/chat/llm_providers/openai_compat.py
+@@ -63,10 +63,15 @@ class OpenAICompatProvider(BaseProvider):
+     def _supports_multimodal(self) -> bool:
+         """
+         Check if this specific provider instance supports multimodal (image) inputs.
+-
+-        Conservative approach: only enable for known vision-capable endpoints.
++
++        Explicit override in provider config takes priority over name detection.
+         Local models (LM Studio, llama.cpp) typically don't support multimodal
+         unless running specific VLM models.
+         """
++        # Explicit override in provider config takes priority
++        if 'supports_vision' in self.config:
++            return bool(self.config['supports_vision'])
++
+         base_url = (self.base_url or '').lower()
+         model = (self.model or '').lower()
+
+@@ -87,14 +92,22 @@ class OpenAICompatProvider(BaseProvider):
+         # OpenRouter - check model name for vision capability
+         if 'openrouter.ai' in base_url:
+-            vision_indicators = ['vision', 'vl', 'llava', 'pixtral', 'gpt-4o']
++            vision_indicators = [
++                'vision', 'vl', 'llava', 'pixtral', 'gpt-4o',
++                'gemma-3', 'gemma-4', 'gemma3', 'gemma4',
++                'moondream', 'internvl', 'smolvlm', 'multimodal',
++            ]
+             supported = any(ind in model for ind in vision_indicators)
+             logger.debug(f"[MULTIMODAL] OpenRouter: model={model}, multimodal={supported}")
+             return supported
+
+         # Local endpoints (LM Studio, llama.cpp, etc.) - check model name
+         if any(local in base_url for local in ['localhost', '127.0.0.1', '0.0.0.0']):
+             # Only enable if model name suggests vision capability
+-            vision_indicators = ['llava', 'vision', 'vl', 'bakllava', 'cogvlm', 'minicpm-v']
++            vision_indicators = [
++                'llava', 'vision', 'vl', 'bakllava', 'cogvlm', 'minicpm-v',
++                'gemma-3', 'gemma-4', 'gemma3', 'gemma4',  # Gemma 3/4 are multimodal
++                'moondream', 'internvl', 'smolvlm', 'multimodal',
++                'phi-4', 'phi4',  # Phi-4 multimodal variants
++            ]
+             supported = any(ind in model for ind in vision_indicators)
+             logger.debug(f"[MULTIMODAL] Local endpoint: model={model}, multimodal={supported}")
+             return supported
+
+---
+
+USAGE
+-----
+Apply with:
+    git apply vision-fix-v2.7.0.patch
+
+Or manually:
+    1. In core/chat/llm_providers/__init__.py, inside the llm_config dict,
+       after the 'strip_penalties' line add:
+           'supports_vision': config.get('supports_vision'),
+
+    2. In core/chat/llm_providers/openai_compat.py, at the top of
+       _supports_multimodal(), before the base_url/model lines, add:
+           if 'supports_vision' in self.config:
+               return bool(self.config['supports_vision'])
+
+    3. Expand the vision_indicators lists for OpenRouter and local endpoints
+       as shown in the diff above.
+
+    4. For any local provider running a multimodal model whose name does not
+       contain a recognised keyword, add to user/settings.json:
+           "supports_vision": true
+       inside the provider's config block. Restart Sapphire.
